@@ -294,9 +294,8 @@ func (s *SubJsonService) realityData(rData map[string]any) map[string]any {
 	} else {
 		rltyData["shortId"] = ""
 	}
-	serverNames, ok := rData["serverNames"].([]any)
-	if ok && len(serverNames) > 0 {
-		rltyData["serverName"] = serverNames[random.Num(len(serverNames))].(string)
+	if serverNames := realityClientSNIs(rData["serverNames"]); len(serverNames) > 0 {
+		rltyData["serverName"] = serverNames[random.Num(len(serverNames))]
 	} else {
 		rltyData["serverName"] = ""
 	}

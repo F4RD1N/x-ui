@@ -470,8 +470,9 @@ func (s *SubService) genVlessLink(inbound *model.Inbound, email string) string {
 		realitySettings, _ := searchKey(realitySetting, "settings")
 		if realitySetting != nil {
 			if sniValue, ok := searchKey(realitySetting, "serverNames"); ok {
-				sNames, _ := sniValue.([]any)
-				params["sni"] = sNames[random.Num(len(sNames))].(string)
+				if sNames := realityClientSNIs(sniValue); len(sNames) > 0 {
+					params["sni"] = sNames[random.Num(len(sNames))]
+				}
 			}
 			if pbkValue, ok := searchKey(realitySettings, "publicKey"); ok {
 				params["pbk"], _ = pbkValue.(string)
@@ -665,8 +666,9 @@ func (s *SubService) genTrojanLink(inbound *model.Inbound, email string) string 
 		realitySettings, _ := searchKey(realitySetting, "settings")
 		if realitySetting != nil {
 			if sniValue, ok := searchKey(realitySetting, "serverNames"); ok {
-				sNames, _ := sniValue.([]any)
-				params["sni"] = sNames[random.Num(len(sNames))].(string)
+				if sNames := realityClientSNIs(sniValue); len(sNames) > 0 {
+					params["sni"] = sNames[random.Num(len(sNames))]
+				}
 			}
 			if pbkValue, ok := searchKey(realitySettings, "publicKey"); ok {
 				params["pbk"], _ = pbkValue.(string)
@@ -1068,6 +1070,19 @@ func (s *SubService) genRemark(inbound *model.Inbound, email string, extra strin
 		}
 	}
 	return strings.Join(remark, separationChar)
+}
+
+// realityClientSNIs returns the REALITY serverNames a client may be given.
+// "*" makes the server accept any SNI; it is never a usable client SNI.
+func realityClientSNIs(v any) []string {
+	list, _ := v.([]any)
+	out := make([]string, 0, len(list))
+	for _, n := range list {
+		if s, ok := n.(string); ok && s != "" && s != "*" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func searchKey(data any, key string) (any, bool) {
