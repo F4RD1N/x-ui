@@ -27,6 +27,7 @@ import (
 	"github.com/xtls/xray-core/common/crypto"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/net"
+	tlssniff "github.com/xtls/xray-core/common/protocol/tls"
 	"github.com/xtls/xray-core/common/utils"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/transport/internet/tls"
@@ -50,8 +51,77 @@ func (c *Conn) HandshakeAddress() net.Address {
 }
 
 func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
+	// Any-SNI: when serverNames contains "*", accept whatever SNI the client
+	// sends and borrow the certificate from that site (Dest follows SNI), so a
+	// client may set any SNI. Explicitly listed names keep the configured Dest.
+	if config != nil && config.ServerNames["*"] {
+		c, config = anySNI(c, config)
+	}
 	realityConn, err := reality.Server(context.Background(), c, config)
 	return &Conn{Conn: realityConn}, err
+}
+
+// anySNI peeks the client's ClientHello, and for an SNI that is not explicitly
+// listed, returns a per-connection config whose Dest is that SNI (so its real
+// certificate is borrowed). The peeked bytes are replayed to the handshake.
+func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config) {
+	cached, sni := peekSNI(c)
+	if len(cached) == 0 {
+		return c, config
+	}
+	rc := &cachedConn{Conn: c, cached: cached}
+	if sni == "" || config.ServerNames[sni] {
+		return rc, config
+	}
+	clone := config.Clone()
+	clone.ServerNames = make(map[string]bool, len(config.ServerNames)+1)
+	for k, v := range config.ServerNames {
+		clone.ServerNames[k] = v
+	}
+	clone.ServerNames[sni] = true
+	clone.Dest = sni + ":443"
+	return rc, clone
+}
+
+// peekSNI reads exactly the first TLS record and returns it (for replay) plus
+// the SNI it carries, or "" when the record is not a parseable ClientHello.
+func peekSNI(c net.Conn) ([]byte, string) {
+	hdr := make([]byte, 5)
+	n, err := io.ReadFull(c, hdr)
+	cached := hdr[:n]
+	if err != nil || n < 5 || hdr[0] != 22 /* handshake */ {
+		return cached, ""
+	}
+	bodyLen := int(hdr[3])<<8 | int(hdr[4])
+	if bodyLen <= 0 || bodyLen > 16384 {
+		return cached, ""
+	}
+	body := make([]byte, bodyLen)
+	m, err := io.ReadFull(c, body)
+	cached = append(cached, body[:m]...)
+	if err != nil {
+		return cached, ""
+	}
+	h, err := tlssniff.SniffTLS(cached)
+	if err != nil {
+		return cached, ""
+	}
+	return cached, h.Domain()
+}
+
+// cachedConn replays already-read bytes before reading from the connection.
+type cachedConn struct {
+	net.Conn
+	cached []byte
+}
+
+func (c *cachedConn) Read(b []byte) (int, error) {
+	if len(c.cached) > 0 {
+		n := copy(b, c.cached)
+		c.cached = c.cached[n:]
+		return n, nil
+	}
+	return c.Conn.Read(b)
 }
 
 type UConn struct {
