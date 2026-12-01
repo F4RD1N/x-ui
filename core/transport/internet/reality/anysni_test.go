@@ -2,7 +2,9 @@ package reality
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	gonet "net"
 	"testing"
@@ -36,16 +38,57 @@ func captureClientHello(t *testing.T, sni string) []byte {
 // mockConn serves a fixed byte stream (the captured hello) then EOF.
 type mockConn struct {
 	gonet.Conn
-	r *bytes.Reader
+	r      *bytes.Reader
+	remote string
 }
 
 func (m *mockConn) Read(p []byte) (int, error) { return m.r.Read(p) }
 func (m *mockConn) Close() error               { return nil }
+func (m *mockConn) RemoteAddr() gonet.Addr {
+	r := m.remote
+	if r == "" {
+		r = "198.51.100.7:40000" // a public client
+	}
+	a, _ := gonet.ResolveTCPAddr("tcp", r)
+	return a
+}
 
-func init() { ensureRecordLensFn = func(*reality.Config, string) {} } // no network in unit tests
+// fake DNS and local addresses for the tests (no network).
+var fakeDNS = map[string][]gonet.IP{
+	"www.microsoft.com": {gonet.ParseIP("2600:1406::1"), gonet.ParseIP("23.45.67.89")},
+	"self.example":      {gonet.ParseIP("203.0.113.10")}, // this machine, see fakeLocal
+	"mixed.example":     {gonet.ParseIP("23.45.67.90"), gonet.ParseIP("203.0.113.10")},
+	"lan.example":       {gonet.ParseIP("10.1.2.3")},
+	"lo.example":        {gonet.ParseIP("127.0.0.1")},
+	"cgnat.example":     {gonet.ParseIP("100.72.1.1")},
+	"public.example":    {gonet.ParseIP("23.45.67.91")},
+}
+
+var fakeLocal = []gonet.IP{gonet.ParseIP("203.0.113.10"), gonet.ParseIP("127.0.0.1")}
+
+func resetAnySNIState() {
+	anySNISeen.Range(func(k, _ any) bool { anySNISeen.Delete(k); return true })
+	sniLookups.Range(func(k, _ any) bool { sniLookups.Delete(k); return true })
+	anySNICount.Store(0)
+	anySNIInFlight.Store(0)
+	localIPs.Lock()
+	localIPs.expires = time.Time{}
+	localIPs.Unlock()
+}
+
+func init() { // no network in unit tests
+	ensureRecordLensFn = func(*reality.Config, string) {}
+	lookupIPFn = func(_ context.Context, h string) ([]gonet.IP, error) {
+		if ips, ok := fakeDNS[h]; ok {
+			return ips, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	localIPsFn = func() []gonet.IP { return fakeLocal }
+}
 
 func TestAdmitSNICap(t *testing.T) {
-	anySNISeen.Range(func(k, _ any) bool { anySNISeen.Delete(k); return true })
+	resetAnySNIState()
 	anySNICount.Store(maxAnySNI - 1)
 	if !admitSNI("a.example") {
 		t.Fatal("first new SNI under the cap must be admitted")
@@ -56,8 +99,7 @@ func TestAdmitSNICap(t *testing.T) {
 	if !admitSNI("a.example") {
 		t.Fatal("an already-admitted SNI must stay admitted after the cap")
 	}
-	anySNISeen.Range(func(k, _ any) bool { anySNISeen.Delete(k); return true })
-	anySNICount.Store(0)
+	resetAnySNIState()
 }
 
 func TestPeekSNI(t *testing.T) {
@@ -72,12 +114,16 @@ func TestPeekSNI(t *testing.T) {
 }
 
 func TestAnySNIDestFollowsSNI(t *testing.T) {
+	resetAnySNIState()
 	hello := captureClientHello(t, "www.microsoft.com")
 	cfg := &reality.Config{ServerNames: map[string]bool{"*": true}, Dest: "default.example:443", Type: "tcp"}
-	rc, out := anySNI(&mockConn{r: bytes.NewReader(hello)}, cfg)
+	rc, out, followed := anySNI(&mockConn{r: bytes.NewReader(hello)}, cfg)
 
-	if out.Dest != "www.microsoft.com:443" {
-		t.Fatalf("Dest = %q, want www.microsoft.com:443 (dest should follow the SNI)", out.Dest)
+	if !followed || out.Dest != "23.45.67.89:443" {
+		t.Fatalf("Dest = %q followed=%v, want the pinned IPv4 23.45.67.89:443", out.Dest, followed)
+	}
+	if anySNIInFlight.Load() != 1 {
+		t.Fatalf("in-flight = %d, want 1 for a followed SNI", anySNIInFlight.Load())
 	}
 	if !out.ServerNames["www.microsoft.com"] {
 		t.Fatal("SNI not added to ServerNames, REALITY would not engage")
@@ -94,8 +140,8 @@ func TestAnySNIDestFollowsSNI(t *testing.T) {
 func TestAnySNIExplicitKeepsDest(t *testing.T) {
 	hello := captureClientHello(t, "listed.example")
 	cfg := &reality.Config{ServerNames: map[string]bool{"*": true, "listed.example": true}, Dest: "listed.example:8443", Type: "tcp"}
-	_, out := anySNI(&mockConn{r: bytes.NewReader(hello)}, cfg)
-	if out.Dest != "listed.example:8443" {
+	_, out, followed := anySNI(&mockConn{r: bytes.NewReader(hello)}, cfg)
+	if followed || out.Dest != "listed.example:8443" {
 		t.Fatalf("Dest = %q, want the configured listed.example:8443 for an explicitly listed SNI", out.Dest)
 	}
 }
@@ -103,12 +149,57 @@ func TestAnySNIExplicitKeepsDest(t *testing.T) {
 func TestAnySNINonTLSPassthrough(t *testing.T) {
 	junk := []byte("not a tls record at all, just bytes")
 	cfg := &reality.Config{ServerNames: map[string]bool{"*": true}, Dest: "default.example:443", Type: "tcp"}
-	rc, out := anySNI(&mockConn{r: bytes.NewReader(junk)}, cfg)
-	if out.Dest != "default.example:443" {
+	rc, out, followed := anySNI(&mockConn{r: bytes.NewReader(junk)}, cfg)
+	if followed || out.Dest != "default.example:443" {
 		t.Fatalf("non-TLS input must keep the configured Dest, got %q", out.Dest)
 	}
 	got, _ := io.ReadAll(rc)
 	if !bytes.Equal(got, junk) {
 		t.Fatal("non-TLS bytes must be replayed unchanged")
 	}
+}
+
+// The 11.24 incident: an SNI resolving to this machine (or to loopback/private
+// space) made the server dial its own listener in an endless loop. None of these
+// may be followed; they must behave like an unlisted SNI.
+func TestAnySNIRefusesUnsafeTargets(t *testing.T) {
+	cases := []struct{ sni, remote, why string }{
+		{"self.example", "", "resolves to this machine"},
+		{"mixed.example", "", "one of its addresses is this machine"},
+		{"lan.example", "", "private address"},
+		{"lo.example", "", "loopback"},
+		{"cgnat.example", "", "CGNAT"},
+		{"unresolvable.example", "", "does not resolve"},
+		{"public.example", "203.0.113.10:5555", "connection comes from this machine"},
+		{"public.example", "127.0.0.1:5555", "connection comes from loopback"},
+	}
+	for _, c := range cases {
+		resetAnySNIState()
+		hello := captureClientHello(t, c.sni)
+		cfg := &reality.Config{ServerNames: map[string]bool{"*": true}, Dest: "default.example:443", Type: "tcp"}
+		rc, out, followed := anySNI(&mockConn{r: bytes.NewReader(hello), remote: c.remote}, cfg)
+		if followed || out != cfg || out.ServerNames[c.sni] {
+			t.Fatalf("%s (%s): followed=%v Dest=%q, want not followed with the original config", c.sni, c.why, followed, out.Dest)
+		}
+		if anySNIInFlight.Load() != 0 {
+			t.Fatalf("%s: in-flight %d, want 0 when not followed", c.sni, anySNIInFlight.Load())
+		}
+		if got, _ := io.ReadAll(rc); !bytes.Equal(got, hello) {
+			t.Fatalf("%s: handshake bytes not replayed intact", c.sni)
+		}
+	}
+}
+
+func TestAnySNIInFlightCap(t *testing.T) {
+	resetAnySNIState()
+	anySNIInFlight.Store(maxAnySNIInFlight)
+	hello := captureClientHello(t, "public.example")
+	cfg := &reality.Config{ServerNames: map[string]bool{"*": true}, Dest: "default.example:443", Type: "tcp"}
+	if _, _, followed := anySNI(&mockConn{r: bytes.NewReader(hello)}, cfg); followed {
+		t.Fatal("followed past the in-flight cap")
+	}
+	if anySNIInFlight.Load() != maxAnySNIInFlight {
+		t.Fatalf("in-flight = %d, want unchanged %d", anySNIInFlight.Load(), maxAnySNIInFlight)
+	}
+	resetAnySNIState()
 }

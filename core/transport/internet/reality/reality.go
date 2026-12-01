@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	gonet "net"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -57,26 +58,54 @@ func Server(c net.Conn, config *reality.Config) (net.Conn, error) {
 	// sends and borrow the certificate from that site (Dest follows SNI), so a
 	// client may set any SNI. Explicitly listed names keep the configured Dest.
 	if config != nil && config.ServerNames["*"] {
-		c, config = anySNI(c, config)
+		var followed bool
+		c, config, followed = anySNI(c, config)
+		if followed {
+			// reality.Server blocks for as long as it relays a client that is
+			// not authenticated, so this counts live followed relays.
+			defer anySNIInFlight.Add(-1)
+		}
 	}
 	realityConn, err := reality.Server(context.Background(), c, config)
 	return &Conn{Conn: realityConn}, err
 }
 
 // anySNI peeks the client's ClientHello, and for an SNI that is not explicitly
-// listed, returns a per-connection config whose Dest is that SNI (so its real
+// listed, returns a per-connection config whose Dest is that site (so its real
 // certificate is borrowed). The peeked bytes are replayed to the handshake.
-func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config) {
+// followed reports whether the SNI was followed; the caller then owns one
+// anySNIInFlight slot and must release it.
+//
+// Following an SNI makes this server open a connection to the host the client
+// names. 2.9.0-dialect.11.24 followed any name, and an SNI resolving to the
+// server itself (or to another server with "*") made each connection dial this
+// listener again: an endless self-loop that exhausted 4M file descriptors on the
+// production fleet within half an hour. So the target must resolve only to
+// public addresses that are not this machine's, the resolved IP is pinned as
+// Dest, connections from this machine are never followed, and live followed
+// relays are capped.
+func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config, bool) {
 	cached, sni := peekSNI(c)
 	if len(cached) == 0 {
-		return c, config
+		return c, config, false
 	}
 	rc := &cachedConn{Conn: c, cached: cached}
 	if sni == "" || config.ServerNames[sni] {
-		return rc, config
+		return rc, config, false
 	}
 	if !admitSNI(sni) {
-		return rc, config // cap reached: behave like an unlisted SNI (REALITY rejects it)
+		return rc, config, false // cap reached: behave like an unlisted SNI (REALITY rejects it)
+	}
+	if isLocalAddr(c.RemoteAddr()) {
+		return rc, config, false // a connection from this machine: never follow (loop guard)
+	}
+	dest, ok := followTarget(sni)
+	if !ok {
+		return rc, config, false
+	}
+	if anySNIInFlight.Add(1) > maxAnySNIInFlight {
+		anySNIInFlight.Add(-1)
+		return rc, config, false
 	}
 	clone := config.Clone()
 	clone.ServerNames = make(map[string]bool, len(config.ServerNames)+1)
@@ -84,9 +113,114 @@ func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config) {
 		clone.ServerNames[k] = v
 	}
 	clone.ServerNames[sni] = true
-	clone.Dest = sni + ":443"
+	clone.Dest = dest
 	ensureRecordLensFn(clone, sni)
-	return rc, clone
+	return rc, clone, true
+}
+
+// maxAnySNIInFlight bounds live followed connections (handshakes plus relays of
+// clients that fail authentication). Past it an SNI is treated as unlisted.
+const maxAnySNIInFlight = 4096
+
+var anySNIInFlight atomic.Int64
+
+// followTarget resolves sni and returns the pinned "ip:443" to borrow from, or
+// false when any address it resolves to is loopback, private, link-local,
+// CGNAT, multicast, unspecified or one of this machine's own addresses.
+func followTarget(sni string) (string, bool) {
+	ips := resolveSNI(sni)
+	if len(ips) == 0 {
+		return "", false
+	}
+	var pick gonet.IP
+	for _, ip := range ips {
+		if !publicIP(ip) || isLocalIP(ip) {
+			return "", false
+		}
+		if pick == nil || (pick.To4() == nil && ip.To4() != nil) {
+			pick = ip
+		}
+	}
+	return gonet.JoinHostPort(pick.String(), "443"), true
+}
+
+var cgnat = &gonet.IPNet{IP: gonet.IPv4(100, 64, 0, 0), Mask: gonet.CIDRMask(10, 32)}
+
+func publicIP(ip gonet.IP) bool {
+	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() ||
+		cgnat.Contains(ip))
+}
+
+// lookupIPFn and localIPsFn are swapped out by unit tests.
+var lookupIPFn = func(ctx context.Context, host string) ([]gonet.IP, error) {
+	return gonet.DefaultResolver.LookupIP(ctx, "ip", host)
+}
+
+var localIPsFn = func() []gonet.IP {
+	addrs, _ := gonet.InterfaceAddrs()
+	ips := make([]gonet.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if n, ok := a.(*gonet.IPNet); ok {
+			ips = append(ips, n.IP)
+		}
+	}
+	return ips
+}
+
+type sniLookup struct {
+	ips     []gonet.IP
+	expires time.Time
+}
+
+var sniLookups sync.Map // sni -> sniLookup; bounded by admitSNI
+
+func resolveSNI(sni string) []gonet.IP {
+	if v, ok := sniLookups.Load(sni); ok && time.Now().Before(v.(sniLookup).expires) {
+		return v.(sniLookup).ips
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ips, err := lookupIPFn(ctx, sni)
+	cancel()
+	ttl := 5 * time.Minute
+	if err != nil || len(ips) == 0 {
+		ips, ttl = nil, 30*time.Second
+	}
+	sniLookups.Store(sni, sniLookup{ips: ips, expires: time.Now().Add(ttl)})
+	return ips
+}
+
+var localIPs struct {
+	sync.Mutex
+	ips     []gonet.IP
+	expires time.Time
+}
+
+func isLocalIP(ip gonet.IP) bool {
+	localIPs.Lock()
+	if time.Now().After(localIPs.expires) {
+		localIPs.ips, localIPs.expires = localIPsFn(), time.Now().Add(30*time.Second)
+	}
+	list := localIPs.ips
+	localIPs.Unlock()
+	for _, l := range list {
+		if l.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLocalAddr(a gonet.Addr) bool {
+	if a == nil {
+		return false
+	}
+	host, _, err := gonet.SplitHostPort(a.String())
+	if err != nil {
+		return false
+	}
+	ip := gonet.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || isLocalIP(ip))
 }
 
 // maxAnySNI bounds how many distinct SNIs one process will follow. Each new SNI
