@@ -16,8 +16,10 @@ import (
 	"net/http"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -73,6 +75,9 @@ func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config) {
 	if sni == "" || config.ServerNames[sni] {
 		return rc, config
 	}
+	if !admitSNI(sni) {
+		return rc, config // cap reached: behave like an unlisted SNI (REALITY rejects it)
+	}
 	clone := config.Clone()
 	clone.ServerNames = make(map[string]bool, len(config.ServerNames)+1)
 	for k, v := range config.ServerNames {
@@ -80,7 +85,61 @@ func anySNI(c net.Conn, config *reality.Config) (net.Conn, *reality.Config) {
 	}
 	clone.ServerNames[sni] = true
 	clone.Dest = sni + ":443"
+	ensureRecordLensFn(clone, sni)
 	return rc, clone
+}
+
+// maxAnySNI bounds how many distinct SNIs one process will follow. Each new SNI
+// costs a detection run and cache entries, and anySNI runs before
+// authentication, so a prober must not be able to grow this without limit.
+const maxAnySNI = 4096
+
+var anySNISeen sync.Map
+var anySNICount atomic.Int64
+
+func admitSNI(sni string) bool {
+	if _, ok := anySNISeen.Load(sni); ok {
+		return true
+	}
+	if anySNICount.Load() >= maxAnySNI {
+		return false
+	}
+	if _, loaded := anySNISeen.LoadOrStore(sni, struct{}{}); !loaded {
+		anySNICount.Add(1)
+	}
+	return true
+}
+
+// ensureRecordLens makes sure REALITY's post-handshake record lengths are known
+// for (Dest, SNI). reality.Server waits — sleeping in 5 s steps, indefinitely —
+// for GlobalPostHandshakeRecordsLens[Dest+" "+SNI+" "+alpn] after the client is
+// authenticated. The listener only detects the configured Dest/serverNames at
+// startup, so a followed SNI must be detected here. The first connection for an
+// SNI waits for detection (upstream reads the real site's post-handshake
+// records with a 5 s deadline, so ~5 s, capped at 6 s); later ones find it
+// cached. Waiting less only drops the client into REALITY's own 5 s sleep.
+// ensureRecordLensFn is swapped out by unit tests so they stay offline.
+var ensureRecordLensFn = ensureRecordLens
+
+func ensureRecordLens(cfg *reality.Config, sni string) {
+	d := cfg.Clone()
+	d.ServerNames = map[string]bool{sni: true}
+	reality.DetectPostHandshakeRecordsLens(d) // no-op for keys already present
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		done := true
+		for alpn := 0; alpn < 3; alpn++ {
+			v, _ := reality.GlobalPostHandshakeRecordsLens.Load(cfg.Dest + " " + sni + " " + strconv.Itoa(alpn))
+			if _, ok := v.([]int); !ok {
+				done = false
+				break
+			}
+		}
+		if done || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // peekSNI reads exactly the first TLS record and returns it (for replay) plus
@@ -110,6 +169,10 @@ func peekSNI(c net.Conn) ([]byte, string) {
 }
 
 // cachedConn replays already-read bytes before reading from the connection.
+// It must satisfy reality.CloseWriteConn (reality.Server hard-asserts the conn
+// to it); this compile-time check fails the build if that ever breaks.
+var _ reality.CloseWriteConn = (*cachedConn)(nil)
+
 type cachedConn struct {
 	net.Conn
 	cached []byte
@@ -122,6 +185,17 @@ func (c *cachedConn) Read(b []byte) (int, error) {
 		return n, nil
 	}
 	return c.Conn.Read(b)
+}
+
+// CloseWrite forwards to the underlying connection. reality.Server requires the
+// connection to be a CloseWriteConn (net.Conn + CloseWrite) — it half-closes the
+// stream when splicing to the borrowed site — and a *net.TCPConn provides it, but
+// embedding the net.Conn interface does not promote it, so forward it explicitly.
+func (c *cachedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 type UConn struct {

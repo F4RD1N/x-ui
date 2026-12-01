@@ -42,6 +42,24 @@ type mockConn struct {
 func (m *mockConn) Read(p []byte) (int, error) { return m.r.Read(p) }
 func (m *mockConn) Close() error               { return nil }
 
+func init() { ensureRecordLensFn = func(*reality.Config, string) {} } // no network in unit tests
+
+func TestAdmitSNICap(t *testing.T) {
+	anySNISeen.Range(func(k, _ any) bool { anySNISeen.Delete(k); return true })
+	anySNICount.Store(maxAnySNI - 1)
+	if !admitSNI("a.example") {
+		t.Fatal("first new SNI under the cap must be admitted")
+	}
+	if admitSNI("b.example") {
+		t.Fatal("a new SNI past the cap must be refused")
+	}
+	if !admitSNI("a.example") {
+		t.Fatal("an already-admitted SNI must stay admitted after the cap")
+	}
+	anySNISeen.Range(func(k, _ any) bool { anySNISeen.Delete(k); return true })
+	anySNICount.Store(0)
+}
+
 func TestPeekSNI(t *testing.T) {
 	hello := captureClientHello(t, "example.org")
 	cached, sni := peekSNI(&mockConn{r: bytes.NewReader(hello)})
