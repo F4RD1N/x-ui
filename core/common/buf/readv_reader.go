@@ -5,6 +5,7 @@ package buf
 
 import (
 	"io"
+	"os"
 	"syscall"
 
 	"github.com/xtls/xray-core/common/platform"
@@ -45,7 +46,7 @@ func (s *allocStrategy) Alloc() []*Buffer {
 
 type multiReader interface {
 	Init([]*Buffer)
-	Read(fd uintptr) int32
+	Read(fd uintptr) (int32, error)
 	Clear()
 }
 
@@ -79,20 +80,30 @@ func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Cou
 func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 	var bs []*Buffer
 	var nBytes int32
+	var readErr error
 	err := r.rawConn.Read(func(fd uintptr) bool {
 		bs = r.alloc.Alloc()
 		r.mr.Init(bs)
-		n := r.mr.Read(fd)
+		n, e := r.mr.Read(fd)
 		r.mr.Clear()
-		if n < 0 {
+		if e != nil {
 			ReleaseMulti(MultiBuffer(bs))
 			bs = nil
-			return false
+			if readvWouldBlock(e) {
+				return false
+			}
+			// A reset or other error ends the read: waiting for the poller
+			// again would park forever, the error having been consumed.
+			readErr = os.NewSyscallError("readv", e)
+			return true
 		}
 
 		nBytes = n
 		return true
 	})
+	if err == nil {
+		err = readErr
+	}
 
 	if err != nil {
 		ReleaseMulti(MultiBuffer(bs))
@@ -128,6 +139,17 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 
 // ReadMultiBuffer implements Reader.
 func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
+	if r.alloc.Current() == 1 && !readvSingle {
+		b, err := ReadBuffer(r.Reader)
+		if b.IsFull() {
+			r.alloc.Adjust(1)
+		}
+		if r.counter != nil && b != nil {
+			r.counter.Add(int64(b.Len()))
+		}
+		return MultiBuffer{b}, err
+	}
+
 	if r.alloc.Current() == 1 {
 		// One buffer: read it the same way, so that an idle connection does
 		// not hold it while waiting. The strategy grows only on a full

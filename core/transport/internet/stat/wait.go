@@ -3,7 +3,13 @@ package stat
 import (
 	"io"
 	"net"
+	"syscall"
 )
+
+type sysConn interface {
+	net.Conn
+	syscall.Conn
+}
 
 // ReadWaiter is a connection that can block until a Read would not block,
 // without holding a buffer while it waits. See WaitReadable.

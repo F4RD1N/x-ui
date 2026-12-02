@@ -20,13 +20,24 @@ func (r *unixReader) Init(bs []*Buffer) {
 	r.iovs = iovs
 }
 
-func (r *unixReader) Read(fd uintptr) int32 {
-	n, e := unix.Readv(int(fd), r.iovs)
-	if e != nil {
-		return -1
+func (r *unixReader) Read(fd uintptr) (int32, error) {
+	for {
+		n, e := unix.Readv(int(fd), r.iovs)
+		if e == unix.EINTR {
+			continue
+		}
+		if e != nil {
+			return -1, e
+		}
+		return int32(n), nil
 	}
-	return int32(n)
 }
+
+func readvWouldBlock(err error) bool {
+	return err == unix.EAGAIN || err == unix.EWOULDBLOCK
+}
+
+const readvSingle = true
 
 func (r *unixReader) Clear() {
 	r.iovs = r.iovs[:0]
