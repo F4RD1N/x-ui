@@ -71,21 +71,28 @@ func NewReadVReader(reader io.Reader, rawConn syscall.RawConn, counter stats.Cou
 	}
 }
 
+// readMulti reads with readv(2). The buffers are taken from the pool only
+// once the socket has data: an attempt that finds nothing to read gives
+// them back before the reader parks in the poller, so a connection that sits
+// idle holds no buffer while it waits. The syscalls made are the same as
+// before; only the moment the buffers are taken moves.
 func (r *ReadVReader) readMulti() (MultiBuffer, error) {
-	bs := r.alloc.Alloc()
-
-	r.mr.Init(bs)
+	var bs []*Buffer
 	var nBytes int32
 	err := r.rawConn.Read(func(fd uintptr) bool {
+		bs = r.alloc.Alloc()
+		r.mr.Init(bs)
 		n := r.mr.Read(fd)
+		r.mr.Clear()
 		if n < 0 {
+			ReleaseMulti(MultiBuffer(bs))
+			bs = nil
 			return false
 		}
 
 		nBytes = n
 		return true
 	})
-	r.mr.Clear()
 
 	if err != nil {
 		ReleaseMulti(MultiBuffer(bs))
@@ -122,14 +129,20 @@ func (r *ReadVReader) readMulti() (MultiBuffer, error) {
 // ReadMultiBuffer implements Reader.
 func (r *ReadVReader) ReadMultiBuffer() (MultiBuffer, error) {
 	if r.alloc.Current() == 1 {
-		b, err := ReadBuffer(r.Reader)
-		if b.IsFull() {
+		// One buffer: read it the same way, so that an idle connection does
+		// not hold it while waiting. The strategy grows only on a full
+		// buffer, as it did when this went through ReadBuffer.
+		mb, err := r.readMulti()
+		if r.counter != nil && mb != nil {
+			r.counter.Add(int64(mb.Len()))
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(mb) == 1 && mb[0].IsFull() {
 			r.alloc.Adjust(1)
 		}
-		if r.counter != nil && b != nil {
-			r.counter.Add(int64(b.Len()))
-		}
-		return MultiBuffer{b}, err
+		return mb, nil
 	}
 
 	mb, err := r.readMulti()

@@ -5,6 +5,7 @@ import (
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 func readOneUDP(r io.Reader) (*Buffer, error) {
@@ -151,11 +152,23 @@ func (r *BufferedReader) Close() error {
 // SingleReader is a Reader that read one Buffer every time.
 type SingleReader struct {
 	io.Reader
+
+	// more is set when the last read filled its buffer, so more data is
+	// probably waiting and there is no point waiting for it first.
+	more bool
 }
 
 // ReadMultiBuffer implements Reader.
 func (r *SingleReader) ReadMultiBuffer() (MultiBuffer, error) {
+	if !r.more {
+		// Wait for data before taking a buffer, so that a connection that
+		// sits idle does not hold one; a no-op where the reader cannot tell.
+		if err := stat.WaitReadable(r.Reader); err != nil {
+			return MultiBuffer{nil}, err
+		}
+	}
 	b, err := ReadBuffer(r.Reader)
+	r.more = b.IsFull()
 	return MultiBuffer{b}, err
 }
 

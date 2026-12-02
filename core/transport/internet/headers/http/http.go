@@ -13,6 +13,7 @@ import (
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/transport/internet/stat"
 )
 
 const (
@@ -90,6 +91,7 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 			copy(buffer.Extend(lenEnding), leftover)
 
 			if _, err := readRequest(bufio.NewReader(bytes.NewReader(headerBuf.Bytes()))); err != io.ErrUnexpectedEOF {
+				buffer.Release()
 				return nil, err
 			}
 		}
@@ -100,12 +102,13 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 		return nil, ErrHeaderToLong
 	}
 
+	// Only the bytes after the header are kept, in a buffer of their own
+	// size: the 8 KB read buffer goes back to the pool now rather than when
+	// they have been read, which may be the life of the connection.
+	leftover := detach(buffer)
+
 	if h.expectedHeader == nil {
-		if buffer.IsEmpty() {
-			buffer.Release()
-			return nil, nil
-		}
-		return buffer, nil
+		return leftover, nil
 	}
 
 	// Parse the request
@@ -131,32 +134,49 @@ func (h *HeaderReader) Read(reader io.Reader) (*buf.Buffer, error) {
 		return nil, ErrHeaderMisMatch
 	}
 
-	if buffer.IsEmpty() {
-		buffer.Release()
-		return nil, nil
+	return leftover, nil
+}
+
+// detach releases b and returns its unread bytes in an exact-size,
+// unpooled buffer, or nil if there are none.
+func detach(b *buf.Buffer) *buf.Buffer {
+	defer b.Release()
+	if b.IsEmpty() {
+		return nil
 	}
-
-	return buffer, nil
+	return buf.FromBytes(append([]byte(nil), b.Bytes()...))
 }
 
+// HeaderWriter writes a header once. It holds the header as an exact-size
+// slice, or, for a server response, only what it is made from: the bytes are
+// formed when written, with the Date taken when the writer was made, so a
+// connection that has not answered yet holds no buffer for its answer.
 type HeaderWriter struct {
-	header *buf.Buffer
+	header []byte
+	resp   *ResponseConfig
+	at     time.Time
 }
 
+// NewHeaderWriter returns a HeaderWriter of the bytes in header, which it
+// releases.
 func NewHeaderWriter(header *buf.Buffer) *HeaderWriter {
+	defer header.Release()
 	return &HeaderWriter{
-		header: header,
+		header: append([]byte(nil), header.Bytes()...),
 	}
 }
 
 func (w *HeaderWriter) Write(writer io.Writer) error {
-	if w.header == nil {
+	header := w.header
+	if header == nil && w.resp != nil {
+		header = responseHeader(w.resp, w.at)
+	}
+	w.header = nil
+	w.resp = nil
+	if header == nil {
 		return nil
 	}
-	err := buf.WriteAllBytes(writer, w.header.Bytes(), nil)
-	w.header.Release()
-	w.header = nil
-	return err
+	return buf.WriteAllBytes(writer, header, nil)
 }
 
 type Conn struct {
@@ -205,6 +225,16 @@ func (c *Conn) Read(b []byte) (int, error) {
 	return c.Conn.Read(b)
 }
 
+// WaitReadable implements stat.ReadWaiter: once the request header and any
+// bytes read with it have been handed out, a Read is a Read of the inner
+// connection, which is then the one to wait on.
+func (c *Conn) WaitReadable() error {
+	if c.oneTimeReader != nil || !c.readBuffer.IsEmpty() {
+		return nil
+	}
+	return stat.WaitReadable(c.Conn)
+}
+
 // Write implements io.Writer.
 func (c *Conn) Write(b []byte) (int, error) {
 	if c.oneTimeWriter != nil {
@@ -238,25 +268,33 @@ func (c *Conn) Close() error {
 	return c.Conn.Close()
 }
 
+// formResponseHeader returns a HeaderWriter of the response, formed when it
+// is written, its Date (if not configured) being now.
 func formResponseHeader(config *ResponseConfig) *HeaderWriter {
-	header := buf.New()
-	common.Must2(header.WriteString(strings.Join([]string{config.GetFullVersion(), config.GetStatusValue().Code, config.GetStatusValue().Reason}, " ")))
-	common.Must2(header.WriteString(CRLF))
+	return &HeaderWriter{
+		resp: config,
+		at:   time.Now(),
+	}
+}
+
+// responseHeader forms the response header bytes, at being its Date.
+func responseHeader(config *ResponseConfig, at time.Time) []byte {
+	var header strings.Builder
+	header.WriteString(strings.Join([]string{config.GetFullVersion(), config.GetStatusValue().Code, config.GetStatusValue().Reason}, " "))
+	header.WriteString(CRLF)
 
 	headers := config.PickHeaders()
 	for _, h := range headers {
-		common.Must2(header.WriteString(h))
-		common.Must2(header.WriteString(CRLF))
+		header.WriteString(h)
+		header.WriteString(CRLF)
 	}
 	if !config.HasHeader("Date") {
-		common.Must2(header.WriteString("Date: "))
-		common.Must2(header.WriteString(time.Now().Format(http.TimeFormat)))
-		common.Must2(header.WriteString(CRLF))
+		header.WriteString("Date: ")
+		header.WriteString(at.Format(http.TimeFormat))
+		header.WriteString(CRLF)
 	}
-	common.Must2(header.WriteString(CRLF))
-	return &HeaderWriter{
-		header: header,
-	}
+	header.WriteString(CRLF)
+	return []byte(header.String())
 }
 
 type Authenticator struct {
@@ -264,24 +302,28 @@ type Authenticator struct {
 }
 
 func (a Authenticator) GetClientWriter() *HeaderWriter {
-	header := buf.New()
+	var header strings.Builder
 	config := a.config.Request
-	common.Must2(header.WriteString(strings.Join([]string{config.GetMethodValue(), config.PickURI(), config.GetFullVersion()}, " ")))
-	common.Must2(header.WriteString(CRLF))
+	header.WriteString(strings.Join([]string{config.GetMethodValue(), config.PickURI(), config.GetFullVersion()}, " "))
+	header.WriteString(CRLF)
 
 	headers := config.PickHeaders()
 	for _, h := range headers {
-		common.Must2(header.WriteString(h))
-		common.Must2(header.WriteString(CRLF))
+		header.WriteString(h)
+		header.WriteString(CRLF)
 	}
-	common.Must2(header.WriteString(CRLF))
+	header.WriteString(CRLF)
 	return &HeaderWriter{
-		header: header,
+		header: []byte(header.String()),
 	}
 }
 
+// GetServerWriter returns the response header writer. Unlike the one a
+// server connection uses, its bytes are formed now.
 func (a Authenticator) GetServerWriter() *HeaderWriter {
-	return formResponseHeader(a.config.Response)
+	return &HeaderWriter{
+		header: responseHeader(a.config.Response, time.Now()),
+	}
 }
 
 func (a Authenticator) Client(conn net.Conn) net.Conn {
@@ -304,7 +346,7 @@ func (a Authenticator) Server(conn net.Conn) net.Conn {
 	if a.config.Request == nil && a.config.Response == nil {
 		return conn
 	}
-	return NewConn(conn, new(HeaderReader).ExpectThisRequest(a.config.Request), a.GetServerWriter(),
+	return NewConn(conn, new(HeaderReader).ExpectThisRequest(a.config.Request), formResponseHeader(a.config.Response),
 		formResponseHeader(resp400),
 		formResponseHeader(resp404),
 		formResponseHeader(resp400))

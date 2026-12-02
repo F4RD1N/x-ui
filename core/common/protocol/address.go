@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -80,14 +81,27 @@ func NewAddressParser(options ...AddressOption) AddressSerializer {
 	return portLastAddressParser{ap: ap}
 }
 
+// maxAddressPortLen is the longest address and port: a port, an address
+// type, a domain length and a domain of 255 bytes.
+const maxAddressPortLen = 2 + 1 + 1 + 255
+
+// addressBuffers are just large enough for one address and port, for a
+// ReadAddressPort caller that passes no buffer: the address is all it reads,
+// so a pooled 8 KB buffer would be taken for a few bytes. Nothing returned
+// keeps a reference to one (a domain is copied into a string, an IP into an
+// array), so it goes back as soon as the address is read.
+var addressBuffers = sync.Pool{New: func() any { return new([maxAddressPortLen]byte) }}
+
 type portFirstAddressParser struct {
 	ap *addressParser
 }
 
 func (p portFirstAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Reader) (net.Address, net.Port, error) {
 	if buffer == nil {
-		buffer = buf.New()
-		defer buffer.Release()
+		p := addressBuffers.Get().(*[maxAddressPortLen]byte)
+		defer addressBuffers.Put(p)
+		buffer = buf.FromBytes(p[:])
+		buffer.Clear()
 	}
 
 	port, err := readPort(buffer, input)
@@ -116,8 +130,10 @@ type portLastAddressParser struct {
 
 func (p portLastAddressParser) ReadAddressPort(buffer *buf.Buffer, input io.Reader) (net.Address, net.Port, error) {
 	if buffer == nil {
-		buffer = buf.New()
-		defer buffer.Release()
+		p := addressBuffers.Get().(*[maxAddressPortLen]byte)
+		defer addressBuffers.Put(p)
+		buffer = buf.FromBytes(p[:])
+		buffer.Clear()
 	}
 
 	addr, err := p.ap.readAddress(buffer, input)

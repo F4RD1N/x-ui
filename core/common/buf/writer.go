@@ -79,15 +79,36 @@ type BufferedWriter struct {
 	buffer    *Buffer
 	buffered  bool
 	flushNext bool
+	// small holds the first few bytes written (a protocol response header,
+	// typically) in an exact-size slice instead of a pooled 8 KB buffer,
+	// until more is written or they are flushed. While it is set, buffer is
+	// nil; takeSmall moves it into a buffer, so everything written to the
+	// underlying writer is byte for byte, call for call, what it was.
+	small []byte
 }
+
+// smallBuffered is the most that BufferedWriter keeps in small.
+const smallBuffered = 512
 
 // NewBufferedWriter creates a new BufferedWriter.
 func NewBufferedWriter(writer Writer) *BufferedWriter {
 	return &BufferedWriter{
 		writer:   writer,
-		buffer:   New(),
 		buffered: true,
 	}
+}
+
+// takeSmall moves small into the buffer, which is then the state the writer
+// would have been in had the bytes been written to a buffer at once.
+func (w *BufferedWriter) takeSmall() {
+	if w.small == nil {
+		return
+	}
+	if w.buffer == nil {
+		w.buffer = New()
+	}
+	common.Must2(w.buffer.Write(w.small))
+	w.small = nil
 }
 
 // WriteByte implements io.ByteWriter.
@@ -109,6 +130,14 @@ func (w *BufferedWriter) Write(b []byte) (int, error) {
 			return writer.Write(b)
 		}
 	}
+
+	if w.buffered && w.buffer == nil && len(w.small)+len(b) <= smallBuffered {
+		small := make([]byte, len(w.small)+len(b))
+		copy(small[copy(small, w.small):], b)
+		w.small = small
+		return len(b), nil
+	}
+	w.takeSmall()
 
 	totalBytes := 0
 	for len(b) > 0 {
@@ -145,6 +174,7 @@ func (w *BufferedWriter) WriteMultiBuffer(b MultiBuffer) error {
 		return w.writer.WriteMultiBuffer(b)
 	}
 
+	w.takeSmall()
 	reader := MultiBufferContainer{
 		MultiBuffer: b,
 	}
@@ -180,6 +210,7 @@ func (w *BufferedWriter) Flush() error {
 }
 
 func (w *BufferedWriter) flushInternal() error {
+	w.takeSmall()
 	if w.buffer.IsEmpty() {
 		return nil
 	}

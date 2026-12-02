@@ -3,6 +3,7 @@ package mux
 import (
 	"encoding/binary"
 	"io"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/bitmask"
@@ -110,18 +111,28 @@ func (f FrameMetadata) WriteTo(b *buf.Buffer) error {
 	return nil
 }
 
+// maxMetaLen is the longest frame metadata accepted.
+const maxMetaLen = 512
+
+var metadataBuffers = sync.Pool{New: func() any { return new([maxMetaLen]byte) }}
+
 // Unmarshal reads FrameMetadata from the given reader.
 func (f *FrameMetadata) Unmarshal(reader io.Reader, readSourceAndLocal bool) error {
 	metaLen, err := serial.ReadUint16(reader)
 	if err != nil {
 		return err
 	}
-	if metaLen > 512 {
+	if metaLen > maxMetaLen {
 		return errors.New("invalid metalen ", metaLen).AtError()
 	}
 
-	b := buf.New()
-	defer b.Release()
+	// A 512-byte buffer for the at most 512 bytes of metadata, not a pooled
+	// 8 KB one; nothing parsed from it keeps a reference to it (addresses
+	// are copied, GlobalID is an array), so it goes back on return.
+	p := metadataBuffers.Get().(*[maxMetaLen]byte)
+	defer metadataBuffers.Put(p)
+	b := buf.FromBytes(p[:metaLen])
+	b.Clear()
 
 	if _, err := b.ReadFullFrom(reader, int32(metaLen)); err != nil {
 		return err
