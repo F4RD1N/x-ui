@@ -64,3 +64,6 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	www.bamsoftware.com/git/dnstt.git v1.20260501.0
 )
+
+// Patched gVisor (TCP processor count per stack), see third_party/gvisor/PATCHES.md.
+replace gvisor.dev/gvisor => ../third_party/gvisor

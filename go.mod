@@ -112,3 +112,6 @@ require (
 // use upstream's parser, which does not know "dialects", and an inbound applied
 // live over the API would silently lose them.
 replace github.com/xtls/xray-core => ./core
+
+// Patched gVisor (TCP processor count per stack), see third_party/gvisor/PATCHES.md.
+replace gvisor.dev/gvisor => ./third_party/gvisor

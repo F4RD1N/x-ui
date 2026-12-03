@@ -63,12 +63,19 @@ func CreateNetTUNWithIPTablesClock(localAddresses []netip.Addr, mtu int, promisc
 	return createNetTUN(localAddresses, mtu, promiscuousMode, clock)
 }
 
+// TCPProcessors is the number of TCP segment processor goroutines in each
+// private stack. gVisor's default is one per GOMAXPROCS; every OpenVPN session
+// owns a stack, so on an 88-core server 2,000 sessions ran ~160,000 processors
+// whose queue locks took all CPU. One session's packets come from a single
+// session loop, so two processors already keep up with it.
+const TCPProcessors = 2
+
 func createNetTUN(localAddresses []netip.Addr, mtu int, promiscuousMode bool, filterClock tcpip.Clock) (tun.Device, *Net, *stack.Stack, error) {
 	// This private stack carries explicitly routed Xray destinations, including
 	// loopback services. Destination policy is enforced by Xray routing.
 	opts := stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocolWithOptions(ipv4.Options{AllowExternalLoopbackTraffic: true}), ipv6.NewProtocolWithOptions(ipv6.Options{AllowExternalLoopbackTraffic: true})},
-		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocolWithProcessors(TCPProcessors), udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4},
 		HandleLocal:        !promiscuousMode,
 	}
 	if filterClock != nil {
